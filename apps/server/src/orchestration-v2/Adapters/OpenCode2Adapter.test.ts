@@ -8281,4 +8281,177 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       assert.deepEqual(stoppedEdits, [TOOL_STOPPED_AWAITING_APPROVAL, undefined]);
     }),
   );
+
+  // regression: #70636
+  it.effect.each([
+    { name: "returns HTTP 500 while still active", mode: "500" as const, bActive: true },
+    {
+      name: "returns HTTP 500 after ending during disconnect",
+      mode: "500" as const,
+      bActive: false,
+    },
+    { name: "never answers while still active", mode: "hang" as const, bActive: true },
+    { name: "never answers after ending during disconnect", mode: "hang" as const, bActive: false },
+  ])(
+    "finishes another OpenCode thread after a reconnect when one thread's history $name",
+    ({ mode, bActive }) =>
+      Effect.gen(function* () {
+        const OTHER = "ses_other_70636";
+        const otherThreadId = ThreadId.make("thread:opencode2-adapter:other-70636");
+        const aReconciled = yield* Deferred.make<void>();
+        let historyReadsB = 0;
+        let streams = 0;
+        const bHistory =
+          mode === "500"
+            ? req(
+                "message.list",
+                { sessionID: OTHER, order: "desc", limit: "50" },
+                { status: 500, body: { message: "Internal Server Error" } },
+              )
+            : msgList([], { sessionID: OTHER, limit: "50" });
+        const harness = yield* openHarness(
+          [
+            ...opening,
+            // Start B before A so B reconciles first and would block A under serial recovery.
+            ...reqData("session.create", "<any>", sessionInfo({ id: OTHER })),
+            ...reqData("session.create", "<any>", sessionInfo({ id: SESSION })),
+            ...instructionsPut(OTHER),
+            ...promptSeq("<any>", undefined, OTHER),
+            execStart(OTHER),
+            ...instructionsPut(SESSION),
+            ...promptSeq("<any>", undefined, SESSION),
+            execStart(SESSION),
+            { type: "runtime_exit", status: "success" },
+            out("event.subscribe"),
+            ...activeSeq({
+              ...(bActive ? { [OTHER]: { type: "running" } } : {}),
+              [SESSION]: { type: "running" },
+            }),
+            ...bHistory,
+            ...msgList([], { sessionID: SESSION, limit: "50" }),
+            ...openRequests([], [], SESSION),
+            ...(mode === "500" && bActive ? openRequests([], [], OTHER) : []),
+            execOk(SESSION),
+            ...(mode === "500" && bActive ? [execOk(OTHER)] : []),
+            ...(mode === "hang" && bActive ? interruptSeq(OTHER) : []),
+          ],
+          {
+            processExit: Effect.never,
+            beforeResponse: (path) => {
+              if (path === "/api/event") streams += 1;
+              if (path === `/api/session/${OTHER}/message`) {
+                historyReadsB += 1;
+                if (mode === "hang") return Effect.never;
+                if (bActive) return Deferred.await(aReconciled);
+              }
+              if (path === `/api/session/${SESSION}/form`) {
+                return Deferred.succeed(aReconciled, undefined).pipe(Effect.asVoid);
+              }
+              return Effect.void;
+            },
+          },
+        );
+        const threadB = yield* harness.ensureThread({
+          threadId: otherThreadId,
+          title: "Thread B",
+          modelSelection: bigPickle,
+          runtimePolicy: policy(),
+        });
+        const threadA = yield* harness.ensureThread({
+          threadId,
+          title: TITLE,
+          modelSelection: bigPickle,
+          runtimePolicy: policy(),
+        });
+        const turnB = yield* threadB.startTurn("hi B");
+        const turnA = yield* threadA.startTurn("hi A");
+        const doneA = yield* turnA.awaitTerminal().pipe(Effect.forkScoped);
+        const doneB = yield* turnB.awaitTerminal().pipe(Effect.forkScoped);
+        // A finishes promptly on the new stream without waiting for any timeout on B.
+        assert.equal((yield* Fiber.join(doneA)).status, "completed");
+        if (mode === "500") {
+          const terminalB = yield* Fiber.join(doneB);
+          assert.equal(terminalB.status, bActive ? "completed" : "failed");
+          if (!bActive) {
+            assert.include(terminalB.failure?.message ?? "", "history");
+          }
+        } else if (bActive) {
+          yield* turnB.interrupt();
+          assert.equal((yield* Fiber.join(doneB)).status, "interrupted");
+        }
+        assert.equal(streams, 2);
+        assert.equal(historyReadsB, 1);
+      }),
+  );
+
+  // regression: #70636
+  it.effect(
+    "bounds a hung history read on an external server without delaying another thread",
+    () =>
+      Effect.gen(function* () {
+        const OTHER = "ses_other_ext_70636";
+        const otherThreadId = ThreadId.make("thread:opencode2-adapter:other-ext-70636");
+        const bAsked = yield* Deferred.make<void>();
+        let historyReadsB = 0;
+        let streams = 0;
+        const harness = yield* openHarness(
+          [
+            ...opening,
+            ...reqData("session.create", "<any>", sessionInfo({ id: OTHER })),
+            ...reqData("session.create", "<any>", sessionInfo({ id: SESSION })),
+            ...instructionsPut(OTHER),
+            ...promptSeq("<any>", undefined, OTHER),
+            execStart(OTHER),
+            ...instructionsPut(SESSION),
+            ...promptSeq("<any>", undefined, SESSION),
+            execStart(SESSION),
+            { type: "runtime_exit", status: "success" },
+            out("event.subscribe"),
+            ...activeSeq({ [SESSION]: { type: "running" } }),
+            ...msgList([], { sessionID: OTHER, limit: "50" }),
+            ...msgList([], { sessionID: SESSION, limit: "50" }),
+            ...openRequests([], [], SESSION),
+            execOk(SESSION),
+          ],
+          {
+            external: true,
+            beforeResponse: (path) => {
+              if (path === "/api/event") streams += 1;
+              if (path === `/api/session/${OTHER}/message`) {
+                historyReadsB += 1;
+                return Deferred.succeed(bAsked, undefined).pipe(Effect.andThen(Effect.never));
+              }
+              if (path === `/api/session/${SESSION}/message`) {
+                return Deferred.await(bAsked);
+              }
+              return Effect.void;
+            },
+          },
+        );
+        const threadB = yield* harness.ensureThread({
+          threadId: otherThreadId,
+          title: "Thread B",
+          modelSelection: bigPickle,
+          runtimePolicy: policy(),
+        });
+        const threadA = yield* harness.ensureThread({
+          threadId,
+          title: TITLE,
+          modelSelection: bigPickle,
+          runtimePolicy: policy(),
+        });
+        const turnB = yield* threadB.startTurn("hi B");
+        const turnA = yield* threadA.startTurn("hi A");
+        const doneA = yield* turnA.awaitTerminal().pipe(Effect.forkScoped);
+        const doneB = yield* turnB.awaitTerminal().pipe(Effect.forkScoped);
+        // A completes immediately before B's external reconcile timeout elapses.
+        assert.equal((yield* Fiber.join(doneA)).status, "completed");
+        yield* TestClock.adjust("15 seconds");
+        const terminalB = yield* Fiber.join(doneB);
+        assert.equal(terminalB.status, "failed");
+        assert.include(terminalB.failure?.message ?? "", "history");
+        assert.equal(streams, 2);
+        assert.equal(historyReadsB, 1);
+      }),
+  );
 });

@@ -354,6 +354,16 @@ interface ThreadState {
   unsettledStarted: boolean;
   /** Stopped after the stream was resubscribed: its end, and maybe its start, are still to be read. */
   stoppedEndAhead: boolean;
+  /** Buffered stream events for this root thread tree while its own reconnect recovery runs. */
+  reconciling:
+    | {
+        readonly events: Array<OpenCode2Client.OpenCode2StreamEvent>;
+        readonly childIds: Set<string>;
+        readonly shellIds: Set<string>;
+        readonly requestIds: Set<string>;
+        readonly done: Deferred.Deferred<void>;
+      }
+    | undefined;
   /** Execution starts seen; lets a check that awaited OpenCode notice a run that began meanwhile. */
   starts: number;
   /** Sends cut off before OpenCode queued them, by ID. True once it queued one after its turn ended. */
@@ -1306,6 +1316,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       unsettled: false,
       unsettledStarted: false,
       stoppedEndAhead: false,
+      reconciling: undefined,
       starts: 0,
       abortedSends: new Map(),
       directory,
@@ -4533,7 +4544,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       if (end.status === "completed" && shouldHoldTurn(state, turn)) {
         yield* stopSteerReconciliation(turn);
         turn.heldEnd = marker === undefined ? end : { ...end, marker };
-        if (streamFailure === undefined) yield* reconcileSteers(state, turn);
+        if (streamFailure === undefined && rootOf(state).reconciling === undefined)
+          yield* reconcileSteers(state, turn);
         // OpenCode can pause a goal without telling this server, such as another process's
         // restart sweep, so confirm the goal is still active before waiting on it.
         if (goalHoldsTurn(state) && !state.goalRefreshing) yield* refreshGoal(state);
@@ -4618,6 +4630,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         turn.before !== undefined ? turn.before : (turn.promptId ?? promptOf(turn.providerTurn));
       const current = () =>
         streamFailure === undefined &&
+        rootOf(state).reconciling === undefined &&
         state.active === turn &&
         turn.heldEnd === end &&
         state.starts === starts;
@@ -4715,7 +4728,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       state.strandedSteers.delete(inboxID);
       yield* backgroundForSteers(state, turn);
       yield* Deferred.succeed(steer.admitted, undefined);
-      if (turn.heldEnd?.marker !== undefined && streamFailure === undefined) {
+      if (
+        turn.heldEnd?.marker !== undefined &&
+        streamFailure === undefined &&
+        rootOf(state).reconciling === undefined
+      ) {
         yield* reconcileSteers(state, turn);
       }
     });
@@ -5125,6 +5142,117 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     /** While reconnecting: the new stream is open, so nothing OpenCode does from here on is missed. */
     let resubscribed = false;
     let reconnected = yield* Deferred.make<void>();
+    /** Root threads whose reconnect recovery is still running while the new stream serves other threads. */
+    const reconcilingRoots = new Set<ThreadState>();
+    /** Resolved once at least one root thread is ready to consume the reconnected stream. */
+    let streamReady: Deferred.Deferred<void> | undefined;
+    const markStreamReady = Effect.fnUntraced(function* () {
+      const ready = streamReady;
+      if (ready === undefined) return;
+      streamReady = undefined;
+      yield* Deferred.succeed(ready, undefined);
+    });
+    const clearReconciling = Effect.fnUntraced(function* (
+      root: ThreadState,
+      target?: NonNullable<ThreadState["reconciling"]>,
+    ) {
+      const current = root.reconciling;
+      if (current === undefined || (target !== undefined && current !== target)) return;
+      root.reconciling = undefined;
+      reconcilingRoots.delete(root);
+      yield* Deferred.succeed(current.done, undefined);
+      yield* markStreamReady();
+    });
+    const rootForSession = (sessionId: string): ThreadState | undefined => {
+      const owner = ownerOf(sessionId);
+      if (owner !== undefined) return rootOf(owner);
+      for (const root of reconcilingRoots) {
+        if (root.reconciling?.childIds.has(sessionId)) return root;
+      }
+      return undefined;
+    };
+    const reconcilingRootOf = (
+      event: OpenCode2Client.OpenCode2StreamEvent,
+    ): ThreadState | undefined => {
+      if (reconcilingRoots.size === 0) return undefined;
+      if (event.type === "mcp.status.changed" || event.type === "model.updated") return undefined;
+      if (event.type === "shell.created") {
+        const sessionId = stringField(event.data.info.metadata, "sessionID");
+        const root = sessionId === undefined ? undefined : rootForSession(sessionId);
+        if (root?.reconciling !== undefined) {
+          root.reconciling.shellIds.add(event.data.info.id);
+          return root;
+        }
+        return undefined;
+      }
+      if (event.type === "shell.exited" || event.type === "shell.deleted") {
+        const tracked = shells.get(event.data.id) ?? settledShells.get(event.data.id);
+        if (tracked !== undefined) {
+          const root = rootOf(tracked.state);
+          return root.reconciling === undefined ? undefined : root;
+        }
+        const known = shellInfo.get(event.data.id);
+        const sessionId =
+          known === undefined ? undefined : stringField(known.metadata, "sessionID");
+        const root = sessionId === undefined ? undefined : rootForSession(sessionId);
+        if (root?.reconciling !== undefined) return root;
+        for (const candidate of reconcilingRoots) {
+          if (candidate.reconciling?.shellIds.has(event.data.id)) return candidate;
+        }
+        return undefined;
+      }
+      if (event.type === "session.created" && event.data.parentID !== undefined) {
+        const root = rootForSession(event.data.parentID);
+        if (root?.reconciling !== undefined) {
+          root.reconciling.childIds.add(event.data.sessionID);
+          return root;
+        }
+        return undefined;
+      }
+      if (
+        event.type === "permission.replied" ||
+        event.type === "form.replied" ||
+        event.type === "form.cancelled"
+      ) {
+        const sessionId = sessionOfEvent(event);
+        const bySession = sessionId === undefined ? undefined : rootForSession(sessionId);
+        if (bySession?.reconciling !== undefined) return bySession;
+        const nativeId = event.type === "permission.replied" ? event.data.requestID : event.data.id;
+        const entry = [...pending.values()].find((candidate) => candidate.native.id === nativeId);
+        if (entry !== undefined) {
+          const root = rootOf(entry.state);
+          return root.reconciling === undefined ? undefined : root;
+        }
+        for (const candidate of reconcilingRoots) {
+          if (candidate.reconciling?.requestIds.has(nativeId)) return candidate;
+        }
+        return undefined;
+      }
+      const sessionId = sessionOfEvent(event);
+      const root = sessionId === undefined ? undefined : rootForSession(sessionId);
+      if (root?.reconciling === undefined) return undefined;
+      if (event.type === "permission.asked") root.reconciling.requestIds.add(event.data.id);
+      else if (event.type === "form.created") root.reconciling.requestIds.add(event.data.form.id);
+      return root;
+    };
+    const processStreamEvent = Effect.fnUntraced(function* (
+      event: OpenCode2Client.OpenCode2StreamEvent,
+    ) {
+      yield* handleEvent(event);
+      if (
+        event.type === "session.execution.started" ||
+        event.type === "unreadable.execution.started" ||
+        executionEnd(event.type) ||
+        event.type === "unreadable.execution.ended" ||
+        event.type === "session.inbox.enqueued" ||
+        event.type === "session.inbox.delivered" ||
+        event.type === "session.inbox.cancelled"
+      ) {
+        const sessionId = sessionOfEvent(event);
+        const state = sessionId === undefined ? undefined : threads.get(sessionId);
+        if (state !== undefined) yield* syncRosterAncestors(state);
+      }
+    });
     /** Turns being set up fail without the stream, so none may meet a pause before a reconnect. */
     const startingTurns = new Set<ProviderAdapter.ProviderAdapterTurnInput>();
     /** Ends a pause already under way. */
@@ -5144,6 +5272,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
 
     const failAll = Effect.fnUntraced(function* (message: string) {
       streamFailure = message;
+      for (const root of [...reconcilingRoots]) yield* clearReconciling(root);
+      yield* markStreamReady();
       yield* Deferred.succeed(reconnected, undefined);
       for (const state of threads.values()) {
         const failure = makeProviderFailure({ message, class: "transport_error" });
@@ -5217,25 +5347,38 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       return true;
     });
 
-    const backfill = Effect.fnUntraced(function* (sessionId: string, state: ThreadState) {
+    const backfill = Effect.fnUntraced(function* (
+      sessionId: string,
+      state: ThreadState,
+      external: boolean,
+    ) {
       const turn = state.active;
       if (turn === undefined) return undefined;
       const promptId = turn.promptId ?? promptOf(turn.providerTurn);
       const { before } = turn;
       if (promptId === undefined && before === undefined) return undefined;
       const start = before !== undefined ? before : promptId;
-      const read = yield* OpenCode2Client.paginate(
+      const list = OpenCode2Client.paginate(
         { sessionID: Session.ID.make(sessionId), order: "desc" as const, limit: 50 },
         client.message.list,
       ).pipe(
         Stream.takeUntil((message) => message.id === start),
         Stream.runCollect,
-        Effect.catchTags({ SessionNotFoundError: () => Effect.succeed(null) }),
+      );
+      const read = yield* (external ? list.pipe(Effect.timeout(RECONCILE_TIMEOUT)) : list).pipe(
+        Effect.catchTags({ SessionNotFoundError: () => Effect.succeed("missing" as const) }),
+        Effect.catch((cause) =>
+          Effect.logWarning(
+            "Could not read OpenCode session history during reconnect.",
+            cause,
+          ).pipe(Effect.as("unreadable" as const)),
+        ),
       );
       return yield* lock.withPermit(
         Effect.gen(function* () {
           if (state.active !== turn) return undefined;
-          if (read === null) return { outcome: "missing" as const };
+          if (read === "missing") return { outcome: "missing" as const };
+          if (read === "unreadable") return { outcome: "unreadable" as const };
           // Without this turn's start in history, all retrieved turns are older.
           const found = start === null || read.at(-1)?.id === start;
           if (!found) return undefined;
@@ -5503,7 +5646,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
     });
 
-    const reconcile = Effect.fn("OpenCode2Adapter.reconcile")(function* (serverExited: boolean) {
+    const prepareReconcile = Effect.fn("OpenCode2Adapter.reconcile")(function* (
+      serverExited: boolean,
+      external: boolean,
+    ) {
       // Read deepest sessions first; subagent turns end before their waiting parents.
       const running = [...threads]
         .filter(([, state]) => state.active !== undefined)
@@ -5520,7 +5666,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         !marked &&
         strays.size === 0
       ) {
-        return;
+        return [] as ReadonlyArray<{
+          readonly root: ThreadState;
+          readonly run: (
+            reconciliation: NonNullable<ThreadState["reconciling"]>,
+          ) => Effect.Effect<void>;
+        }>;
       }
       // Read before the active sessions: a prompt answered in between starts a run they don't list.
       const submitting = new Set(
@@ -5534,17 +5685,32 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
       }
       for (const childId of strays.keys()) if (!(childId in active)) strays.delete(childId);
-      const recovered = new Set<ThreadState>();
-      const recoverJobs = Effect.fnUntraced(function* (state: ThreadState) {
-        if (recovered.has(state)) return;
-        recovered.add(state);
-        if (state.pendingScriptDiscovery !== undefined || state.scriptJobs.size > 0) {
-          yield* recoverScripts(state);
+      yield* lock.withPermit(
+        Effect.gen(function* () {
+          // Stopped off the lock this reconcile holds; one still running waits for a Stop.
+          for (const thread of new Set([...strays.values()].map(rootOf))) {
+            yield* Effect.forkIn(stopStrays(thread), sessionScope);
+          }
+        }),
+      );
+      const roots = new Set<ThreadState>();
+      for (const [, state] of running) roots.add(rootOf(state));
+      for (const state of background) roots.add(state);
+      for (const state of threads.values()) {
+        if (
+          state.pendingScriptDiscovery !== undefined ||
+          state.scriptJobs.size > 0 ||
+          [...state.imageJobs.values()].some((job) => job.status === "running")
+        ) {
+          roots.add(rootOf(state));
         }
-        yield* lock
-          .withPermit(recoverImages(state).pipe(Effect.timeout(INVENTORY_TIMEOUT)))
-          .pipe(Effect.ignore({ log: true }));
-      });
+      }
+      for (const sessionId of Object.keys(active)) {
+        const owner = ownerOf(sessionId);
+        if (owner !== undefined) roots.add(rootOf(owner));
+      }
+      for (const entry of pending.values()) roots.add(rootOf(entry.state));
+
       const settleLost = Effect.fnUntraced(function* (state: ThreadState, ending?: ActiveTurn) {
         const roster = state.providerThread.pendingBackgroundTasks ?? [];
         const lost = runningCalls(state).filter((call) => {
@@ -5567,123 +5733,200 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
         for (const session of sessions.toReversed()) yield* syncRoster(session);
       });
-      for (const [sessionId, state] of running) {
-        const turn = state.active;
-        if (turn === undefined) continue;
-        turn.missedEvents = true;
-        const ended = yield* backfill(sessionId, state);
-        yield* placeRemainingShells([state]);
-        if (ended?.outcome === "missing") {
-          delete active[Session.ID.make(sessionId)];
-          busy.delete(sessionId);
-        }
-        // A run stops reading events at an interrupted terminal, so lost work settles before it.
-        const settlesLost = !(sessionId in active) && background.includes(state);
-        if (settlesLost) yield* Effect.forEach(sessionsOf(state), recoverJobs, { discard: true });
-        yield* lock.withPermit(
-          Effect.gen(function* () {
-            if (state.active !== turn) return;
-            if (sessionId in active) {
-              return yield* clearHeldEnd(turn);
+
+      return [...roots].map((root) => {
+        const rootRunning = running.filter(([, state]) => rootOf(state) === root);
+        const rootHasBackground = background.includes(root);
+        return {
+          root,
+          run: Effect.fn("OpenCode2Adapter.reconcileRoot")(function* (
+            reconciliation: NonNullable<ThreadState["reconciling"]>,
+          ) {
+            const recovered = new Set<ThreadState>();
+            const recoverJobs = Effect.fnUntraced(function* (state: ThreadState) {
+              if (recovered.has(state)) return;
+              recovered.add(state);
+              if (state.pendingScriptDiscovery !== undefined || state.scriptJobs.size > 0) {
+                yield* recoverScripts(state);
+              }
+              yield* lock
+                .withPermit(recoverImages(state).pipe(Effect.timeout(INVENTORY_TIMEOUT)))
+                .pipe(Effect.ignore({ log: true }));
+            });
+            for (const [sessionId, state] of rootRunning) {
+              const turn = state.active;
+              if (turn === undefined) continue;
+              turn.missedEvents = true;
+              const ended = yield* backfill(sessionId, state, external);
+              yield* placeRemainingShells([state]);
+              if (ended?.outcome === "missing") {
+                delete active[Session.ID.make(sessionId)];
+                busy.delete(sessionId);
+              }
+              // A run stops reading events at an interrupted terminal, so lost work settles before it.
+              const settlesLost = !(sessionId in active) && state === root && rootHasBackground;
+              if (settlesLost)
+                yield* Effect.forEach(sessionsOf(state), recoverJobs, { discard: true });
+              yield* lock.withPermit(
+                Effect.gen(function* () {
+                  if (state.active !== turn) return;
+                  if (sessionId in active) {
+                    return yield* clearHeldEnd(turn);
+                  }
+                  // The new stream brings this run's events, or its failed request ends the turn.
+                  if (
+                    (ended === undefined || ended.outcome === "unreadable") &&
+                    (turn.submitting || submitting.has(turn)) &&
+                    !turn.interrupted
+                  ) {
+                    return;
+                  }
+                  if (settlesLost) yield* settleLost(state, turn);
+                  if (ended?.outcome === "missing") {
+                    yield* finishTurn(state, { status: "interrupted" }, "broken");
+                    return yield* emitLost(state);
+                  }
+                  if (ended?.outcome === "unreadable") {
+                    const terminal: TurnTerminal = turn.interrupted
+                      ? { status: "interrupted" }
+                      : {
+                          status: "failed",
+                          failure: makeProviderFailure({
+                            message:
+                              "OpenCode could not read the thread's history after T3 Code reconnected.",
+                            class: "transport_error",
+                          }),
+                        };
+                    yield* endExecution(state, turn, terminal);
+                    return yield* emitLost(state);
+                  }
+                  const terminal: TurnTerminal =
+                    ended?.outcome === "succeeded" && !ended.cutOff
+                      ? { status: turn.interrupted ? "interrupted" : "completed" }
+                      : ended?.outcome === "failed"
+                        ? {
+                            status: "failed",
+                            failure:
+                              ended.error === undefined
+                                ? makeProviderFailure({
+                                    message:
+                                      "OpenCode ended the turn with an error while T3 Code was reconnecting.",
+                                    class: "provider_error",
+                                  })
+                                : executionFailure(ended.error),
+                          }
+                        : { status: "interrupted" };
+                  if (
+                    ended?.outcome === "succeeded" &&
+                    ended.cutOff &&
+                    !turn.interrupted &&
+                    awaitsNewSteer(state, turn)
+                  ) {
+                    turn.heldEnd = { ...terminal, marker: { idleID: ended.idleID } };
+                    return yield* emitLost(state);
+                  }
+                  yield* endExecution(
+                    state,
+                    turn,
+                    terminal,
+                    ended?.idleID === undefined ? undefined : { idleID: ended.idleID },
+                  );
+                  yield* emitLost(state);
+                }),
+              );
             }
-            // The new stream brings this run's events, or its failed request ends the turn.
-            if (
-              ended === undefined &&
-              (turn.submitting || submitting.has(turn)) &&
-              !turn.interrupted
-            ) {
-              return;
+            for (const state of sessionsOf(root)) yield* recoverJobs(state);
+            // A turn stopped during recovery is not read, so its shells keep their own rows.
+            yield* placeRemainingShells(sessionsOf(root));
+            if (rootHasBackground) {
+              yield* lock.withPermit(
+                Effect.gen(function* () {
+                  yield* settleLost(root);
+                  yield* emitLost(root);
+                }),
+              );
             }
-            if (settlesLost) yield* settleLost(state, turn);
-            if (ended?.outcome === "missing") {
-              yield* finishTurn(state, { status: "interrupted" }, "broken");
-              return yield* emitLost(state);
+            const listed = new Map<string, Set<string>>();
+            const unreadableRequests = new Set<string>();
+            for (const sessionId of Object.keys(active)) {
+              const owner = ownerOf(sessionId);
+              if (owner === undefined || rootOf(owner) !== root) continue;
+              const turn = requestTurn(sessionId)?.turn;
+              // Replies may settle during these reads; an older snapshot must not ask again.
+              const known = new Set([...pending.values()].map((entry) => entry.native.id));
+              const sessionID = Session.ID.make(sessionId);
+              const listRequests = Effect.all([
+                client.permission.list({ sessionID }),
+                client.session.form.list({ sessionID }),
+              ]);
+              const requests = yield* (
+                external ? listRequests.pipe(Effect.timeout(RECONCILE_TIMEOUT)) : listRequests
+              ).pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning(
+                    "Could not list OpenCode requests during reconnect.",
+                    cause,
+                  ).pipe(Effect.as(undefined)),
+                ),
+              );
+              if (requests === undefined) {
+                unreadableRequests.add(sessionId);
+                continue;
+              }
+              const [permissions, forms] = requests;
+              yield* lock.withPermit(
+                Effect.gen(function* () {
+                  if (ownerOf(sessionId) !== owner || requestTurn(sessionId)?.turn !== turn) return;
+                  listed.set(
+                    sessionId,
+                    new Set([...permissions, ...forms].map((request) => request.id)),
+                  );
+                  const shown = new Set([...pending.values()].map((entry) => entry.native.id));
+                  for (const request of permissions) {
+                    if (!shown.has(request.id) && !known.has(request.id))
+                      yield* onAsked({ type: "permission", request });
+                  }
+                  for (const form of forms) {
+                    if (!shown.has(form.id) && !known.has(form.id))
+                      yield* onAsked({ type: "form", form });
+                  }
+                }),
+              );
             }
-            const terminal: TurnTerminal =
-              ended?.outcome === "succeeded" && !ended.cutOff
-                ? { status: turn.interrupted ? "interrupted" : "completed" }
-                : ended?.outcome === "failed"
-                  ? {
-                      status: "failed",
-                      failure:
-                        ended.error === undefined
-                          ? makeProviderFailure({
-                              message:
-                                "OpenCode ended the turn with an error while T3 Code was reconnecting.",
-                              class: "provider_error",
-                            })
-                          : executionFailure(ended.error),
+            yield* lock.withPermit(
+              Effect.gen(function* () {
+                if (root.reconciling !== reconciliation) return;
+                for (const entry of Array.from(pending.values())) {
+                  if (rootOf(entry.state) !== root) continue;
+                  if (unreadableRequests.has(entry.sessionId)) continue;
+                  if (listed.get(entry.sessionId)?.has(entry.native.id) !== true) {
+                    yield* settleRequest(entry, "cancelled");
+                  }
+                }
+                root.reconciling = undefined;
+                reconcilingRoots.delete(root);
+                yield* Effect.gen(function* () {
+                  for (const event of reconciliation.events) {
+                    yield* processStreamEvent(event);
+                  }
+                  for (const session of sessionsOf(root)) {
+                    const turn = session.active;
+                    if (turn?.heldEnd?.marker !== undefined && streamFailure === undefined) {
+                      yield* reconcileSteers(session, turn);
                     }
-                  : { status: "interrupted" };
-            if (
-              ended?.outcome === "succeeded" &&
-              ended.cutOff &&
-              !turn.interrupted &&
-              awaitsNewSteer(state, turn)
-            ) {
-              turn.heldEnd = { ...terminal, marker: { idleID: ended.idleID } };
-              return yield* emitLost(state);
-            }
-            yield* endExecution(
-              state,
-              turn,
-              terminal,
-              ended?.idleID === undefined ? undefined : { idleID: ended.idleID },
+                  }
+                }).pipe(
+                  Effect.ensuring(
+                    Deferred.succeed(reconciliation.done, undefined).pipe(
+                      Effect.andThen(markStreamReady()),
+                    ),
+                  ),
+                );
+              }),
             );
-            yield* emitLost(state);
           }),
-        );
-      }
-      for (const state of threads.values()) yield* recoverJobs(state);
-      yield* lock.withPermit(
-        Effect.gen(function* () {
-          for (const state of background) {
-            yield* settleLost(state);
-            yield* emitLost(state);
-          }
-          // Stopped off the lock this reconcile holds; one still running waits for a Stop.
-          for (const thread of new Set([...strays.values()].map(rootOf))) {
-            yield* Effect.forkIn(stopStrays(thread), sessionScope);
-          }
-        }),
-      );
-      const listed = new Map<string, Set<string>>();
-      for (const sessionId of Object.keys(active)) {
-        const owner = ownerOf(sessionId);
-        if (owner === undefined) continue;
-        const turn = requestTurn(sessionId)?.turn;
-        // Replies may settle during these reads; an older snapshot must not ask again.
-        const known = new Set([...pending.values()].map((entry) => entry.native.id));
-        const sessionID = Session.ID.make(sessionId);
-        const [permissions, forms] = yield* Effect.all([
-          client.permission.list({ sessionID }),
-          client.session.form.list({ sessionID }),
-        ]);
-        yield* lock.withPermit(
-          Effect.gen(function* () {
-            if (ownerOf(sessionId) !== owner || requestTurn(sessionId)?.turn !== turn) return;
-            listed.set(sessionId, new Set([...permissions, ...forms].map((request) => request.id)));
-            const shown = new Set([...pending.values()].map((entry) => entry.native.id));
-            for (const request of permissions) {
-              if (!shown.has(request.id) && !known.has(request.id))
-                yield* onAsked({ type: "permission", request });
-            }
-            for (const form of forms) {
-              if (!shown.has(form.id) && !known.has(form.id))
-                yield* onAsked({ type: "form", form });
-            }
-          }),
-        );
-      }
-      yield* lock.withPermit(
-        Effect.gen(function* () {
-          for (const entry of Array.from(pending.values())) {
-            if (listed.get(entry.sessionId)?.has(entry.native.id) !== true) {
-              yield* settleRequest(entry, "cancelled");
-            }
-          }
-        }),
-      );
+        };
+      });
     });
 
     const reconnect = Effect.gen(function* () {
@@ -5748,14 +5991,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       for (const state of threads.values()) {
         yield* recoverShells(state).pipe(Effect.ignore({ log: true }));
       }
-      // An owned process's exit, rather than a read deadline, bounds recovery; the bounded retry
-      // below then borrows a restarted server. HTTP waits stay outside the event lock so Stop can still settle.
-      yield* next.processExit === undefined
-        ? reconcile(serverExited).pipe(Effect.timeout(RECONCILE_TIMEOUT))
-        : whileAlive(next.processExit, reconcile(serverExited));
-      // A turn stopped during recovery is not read, so its shells keep their own rows.
-      yield* placeRemainingShells([...threads.values()]);
-      return stream;
+      // An owned process's exit, rather than a read deadline, bounds session-wide recovery;
+      // per-thread history/request reads then run in isolated fibers so one stalled thread never blocks others.
+      const external = next.processExit === undefined;
+      const reconcileTasks = yield* external
+        ? prepareReconcile(serverExited, true).pipe(Effect.timeout(RECONCILE_TIMEOUT))
+        : whileAlive(next.processExit, prepareReconcile(serverExited, false));
+      const reconcilingRootSet = new Set(reconcileTasks.map((task) => task.root));
+      const unreconciled = [...threads.values()].filter(
+        (state) => !reconcilingRootSet.has(rootOf(state)),
+      );
+      if (unreconciled.length > 0) yield* placeRemainingShells(unreconciled);
+      return { stream, reconcileTasks };
     }).pipe(
       // Retry and the session failure in follow only see typed errors.
       Effect.catchDefect((cause) =>
@@ -5783,28 +6030,29 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       stream: Stream.Stream<OpenCode2Client.OpenCode2StreamEvent, unknown>,
       /** Waited before reconnecting if this stream ends within RECONNECT_DELAY of opening. */
       earlyEndDelay: Duration.Duration,
+      waitForStream?: Deferred.Deferred<void>,
     ): Effect.Effect<void> =>
-      stream.pipe(
-        Stream.runForEach((event) =>
-          lock.withPermit(
-            Effect.gen(function* () {
-              yield* handleEvent(event);
-              if (
-                event.type === "session.execution.started" ||
-                event.type === "unreadable.execution.started" ||
-                executionEnd(event.type) ||
-                event.type === "unreadable.execution.ended" ||
-                event.type === "session.inbox.enqueued" ||
-                event.type === "session.inbox.delivered" ||
-                event.type === "session.inbox.cancelled"
-              ) {
-                const sessionId = sessionOfEvent(event);
-                const state = sessionId === undefined ? undefined : threads.get(sessionId);
-                if (state !== undefined) yield* syncRosterAncestors(state);
-              }
-            }),
+      Effect.gen(function* () {
+        if (waitForStream !== undefined) {
+          yield* connection.processExit === undefined
+            ? Deferred.await(waitForStream)
+            : Deferred.await(waitForStream).pipe(Effect.raceFirst(connection.processExit));
+        }
+        yield* stream.pipe(
+          Stream.runForEach((event) =>
+            lock.withPermit(
+              Effect.gen(function* () {
+                const reconcilingRoot = reconcilingRootOf(event);
+                if (reconcilingRoot?.reconciling !== undefined) {
+                  reconcilingRoot.reconciling.events.push(event);
+                  return;
+                }
+                yield* processStreamEvent(event);
+              }),
+            ),
           ),
-        ),
+        );
+      }).pipe(
         Effect.exit,
         Effect.timed,
         Effect.flatMap(([lasted]) =>
@@ -5813,12 +6061,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             streamFailure = "The OpenCode event stream was lost. Reconnecting.";
             resubscribed = false;
             yield* lock.withPermit(
-              Effect.forEach(
-                threads.values(),
-                (state) =>
-                  state.active === undefined ? Effect.void : stopSteerReconciliation(state.active),
-                { discard: true },
-              ),
+              Effect.gen(function* () {
+                for (const root of [...reconcilingRoots]) yield* clearReconciling(root);
+                yield* markStreamReady();
+                yield* Effect.forEach(
+                  threads.values(),
+                  (state) =>
+                    state.active === undefined
+                      ? Effect.void
+                      : stopSteerReconciliation(state.active),
+                  { discard: true },
+                );
+              }),
             );
             yield* Effect.logWarning("Lost the OpenCode event stream; reconnecting.");
             yield* setStartupPhase("connecting");
@@ -5849,23 +6103,59 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 failAll("The OpenCode event stream was lost and could not reconnect."),
               );
             }
-            yield* lock.withPermit(
+            const nextWaitForStream = yield* lock.withPermit(
               Effect.gen(function* () {
                 streamFailure = undefined;
+                for (const { root, run } of next.value.reconcileTasks) {
+                  const reconciliation: NonNullable<ThreadState["reconciling"]> = {
+                    events: [],
+                    childIds: new Set(),
+                    shellIds: new Set(),
+                    requestIds: new Set(),
+                    done: yield* Deferred.make<void>(),
+                  };
+                  root.reconciling = reconciliation;
+                  reconcilingRoots.add(root);
+                  yield* Effect.forkIn(
+                    run(reconciliation).pipe(
+                      Effect.catchDefect((cause) =>
+                        Effect.logWarning("OpenCode thread recovery failed unexpectedly.", cause),
+                      ),
+                      Effect.ensuring(clearReconciling(root, reconciliation)),
+                    ),
+                    currentScope,
+                  );
+                }
                 for (const state of threads.values()) {
+                  if (rootOf(state).reconciling !== undefined) continue;
                   const turn = state.active;
                   if (turn?.heldEnd?.marker !== undefined) yield* reconcileSteers(state, turn);
                 }
+                // Wait to pull the stream only when every root thread is still reconciling;
+                // as soon as any root thread is ready (or a new thread opens), reading starts at once.
+                const anyReady =
+                  reconcilingRoots.size === 0 ||
+                  [...threads.values()].some(
+                    (state) => state.subagent === undefined && state.reconciling === undefined,
+                  );
+                if (anyReady) {
+                  streamReady = undefined;
+                  return undefined;
+                }
+                const ready = yield* Deferred.make<void>();
+                streamReady = ready;
+                return ready;
               }),
             );
             const done = reconnected;
             reconnected = yield* Deferred.make<void>();
             yield* Deferred.succeed(done, undefined);
             return yield* follow(
-              next.value,
+              next.value.stream,
               Duration.isZero(delay)
                 ? RECONNECT_DELAY
                 : Duration.min(Duration.times(delay, 2), MAX_REOPEN_DELAY),
+              nextWaitForStream,
             );
           }),
         ),
@@ -6768,11 +7058,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         turn.promptId = nativeId;
         turn.awaitingFirstMessage = true;
       }
-      if (streamFailure !== undefined) {
+      if (streamFailure !== undefined || rootOf(state).reconciling !== undefined) {
         return yield* new ProviderAdapter.ProviderAdapterEventStreamError({
           driver,
           providerSessionId: input.providerSessionId,
-          cause: streamFailure,
+          cause:
+            streamFailure ?? "The OpenCode thread is still recovering after T3 Code reconnected.",
         });
       }
       state.active = turn;
@@ -7294,6 +7585,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             directory,
           );
           state.policy = policy;
+          if (state.reconciling === undefined) yield* markStreamReady();
           return state.providerThread;
         },
         (effect, threadInput) =>
@@ -7325,6 +7617,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const cwd = threadInput.runtimePolicy?.cwd;
           const loaded = threads.has(sessionId);
           const state = register(providerThread, native, cwd ?? native.location.directory);
+          if (state.reconciling === undefined) yield* markStreamReady();
           if (!loaded) {
             state.loadedAt = providerThread.updatedAt;
             latestLoads.set(sessionId, state.loadedAt);
@@ -7377,6 +7670,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           if (streamFailure !== undefined) {
             yield* Deferred.succeed(turnWaiting, undefined);
             yield* Deferred.await(reconnected).pipe(Effect.timeout(RECONNECT_WAIT), Effect.ignore);
+          }
+          const targetSessionId = turnInput.providerThread.nativeThreadRef?.nativeId;
+          const targetState = targetSessionId == null ? undefined : threads.get(targetSessionId);
+          const targetReconciling =
+            targetState === undefined ? undefined : rootOf(targetState).reconciling;
+          if (targetReconciling !== undefined) {
+            yield* Deferred.await(targetReconciling.done).pipe(
+              Effect.timeout(RECONNECT_WAIT),
+              Effect.ignore,
+            );
           }
           // Before the turn is announced: Stop can cancel a start only until then.
           if (
@@ -7664,7 +7967,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               );
               admission.status = "sent";
               admission.serverExits = serverExits;
-              if (turn.heldEnd?.marker !== undefined && streamFailure === undefined) {
+              if (
+                turn.heldEnd?.marker !== undefined &&
+                streamFailure === undefined &&
+                rootOf(state).reconciling === undefined
+              ) {
                 yield* reconcileSteers(state, turn, RECONNECT_DELAY);
               }
               return false;
@@ -7783,7 +8090,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             turn.interruptConfirmed = true;
           }
           // Recovery may hold the terminal event behind a blocked history read.
-          if (reply.value.interrupted && streamFailure !== undefined) {
+          if (
+            reply.value.interrupted &&
+            (streamFailure !== undefined || rootOf(state).reconciling !== undefined)
+          ) {
             return yield* lock.withPermit(
               Effect.gen(function* () {
                 if (state.active !== turn) return;
@@ -7823,7 +8133,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                   sessionId in active ||
                   state.starts !== starts ||
                   // A reconnect reads what the turn missed before it settles the turn.
-                  streamFailure !== undefined
+                  streamFailure !== undefined ||
+                  rootOf(state).reconciling !== undefined
                 ) {
                   return false;
                 }
@@ -7984,7 +8295,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           state === undefined ||
           state.active !== undefined ||
           hasBackground(state) ||
-          state.lostTasks.length > 0
+          state.lostTasks.length > 0 ||
+          rootOf(state).reconciling !== undefined
         ) {
           return;
         }
@@ -8212,6 +8524,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           // Forks inherit source worktrees and skip initial resume; relocate to the destination now.
           const cwd = forkInput.runtimePolicy?.cwd;
           const state = register(providerThread, forked, cwd ?? forked.location.directory);
+          if (state.reconciling === undefined) yield* markStreamReady();
           yield* writeRules(state, forkInput.runtimePolicy ?? state.policy);
           if (cwd != null && forked.location.directory !== cwd) {
             yield* client.session.move({
